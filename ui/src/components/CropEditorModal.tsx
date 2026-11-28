@@ -66,6 +66,27 @@ function squareRect(r: Rect, natW: number, natH: number): Rect {
   return { x: Math.round(x), y: Math.round(y), w: side, h: side };
 }
 
+// Expand a crop rect outward to pull in `padPx` output-pixels of extra image on
+// each side, clamped to the image and aspect-preserving. This mirrors exactly
+// what auto_crop.py does on export, so the editor preview is WYSIWYG.
+function expandRect(r: Rect, padPx: number, outW: number, outH: number, natW: number, natH: number): Rect {
+  if (padPx <= 0 || outW <= 0 || outH <= 0) return r;
+  const innerW = Math.max(1, outW - 2 * padPx);
+  const innerH = Math.max(1, outH - 2 * padPx);
+  const dx = Math.round((padPx * r.w) / innerW);
+  const dy = Math.round((padPx * r.h) / innerH);
+  let nw = r.w + 2 * dx;
+  let nh = r.h + 2 * dy;
+  const fit = Math.min(1, natW / nw, natH / nh);
+  nw = Math.max(1, Math.round(nw * fit));
+  nh = Math.max(1, Math.round(nh * fit));
+  const cx = r.x + r.w / 2;
+  const cy = r.y + r.h / 2;
+  const x = clamp(Math.round(cx - nw / 2), 0, natW - nw);
+  const y = clamp(Math.round(cy - nh / 2), 0, natH - nh);
+  return { x, y, w: nw, h: nh };
+}
+
 async function readSSE(res: Response, onEvent: (e: any) => void): Promise<void> {
   if (!res.body) return;
   const reader = res.body.getReader();
@@ -116,6 +137,7 @@ function CropThumb({
   natW,
   natH,
   rect,
+  padRect,
   lockSquare,
   showEdges,
   outLabel,
@@ -128,6 +150,7 @@ function CropThumb({
   natW: number;
   natH: number;
   rect: Rect;
+  padRect: Rect;
   lockSquare: boolean;
   showEdges: boolean;
   outLabel: string;
@@ -215,6 +238,11 @@ function CropThumb({
     dragRef.current = { mode, startX: e.clientX, startY: e.clientY, rect: { ...rect } };
   };
 
+  // When padding expands the export region, the darkened area and outer outline
+  // follow padRect (what's actually saved); the draggable box stays at rect.
+  const hasPad =
+    padRect.x !== rect.x || padRect.y !== rect.y || padRect.w !== rect.w || padRect.h !== rect.h;
+
   return (
     <div className="flex flex-col gap-1">
       <div
@@ -231,22 +259,38 @@ function CropThumb({
         />
         {scale > 0 && (
           <>
-            {/* dim mask outside the crop (four panels) */}
+            {/* dim mask outside the exported region (follows padRect) */}
             <div className="pointer-events-none absolute inset-0">
-              <div className="absolute left-0 right-0 top-0 bg-black/50" style={{ height: rect.y * scale }} />
+              <div className="absolute left-0 right-0 top-0 bg-black/50" style={{ height: padRect.y * scale }} />
               <div
                 className="absolute left-0 right-0 bottom-0 bg-black/50"
-                style={{ top: (rect.y + rect.h) * scale }}
+                style={{ top: (padRect.y + padRect.h) * scale }}
               />
               <div
                 className="absolute left-0 bg-black/50"
-                style={{ top: rect.y * scale, height: rect.h * scale, width: rect.x * scale }}
+                style={{ top: padRect.y * scale, height: padRect.h * scale, width: padRect.x * scale }}
               />
               <div
                 className="absolute right-0 bg-black/50"
-                style={{ top: rect.y * scale, height: rect.h * scale, left: (rect.x + rect.w) * scale }}
+                style={{ top: padRect.y * scale, height: padRect.h * scale, left: (padRect.x + padRect.w) * scale }}
               />
             </div>
+            {/* exported region outline (crop + pad); solid amber when padding adds context */}
+            {hasPad && (
+              <div
+                className="pointer-events-none absolute border border-amber-400/80"
+                style={{
+                  left: padRect.x * scale,
+                  top: padRect.y * scale,
+                  width: padRect.w * scale,
+                  height: padRect.h * scale,
+                }}
+              >
+                <div className="absolute right-0.5 bottom-0.5 rounded bg-black/70 px-1 py-0.5 text-[9px] font-medium tabular-nums text-amber-300">
+                  export {Math.round(padRect.w)}×{Math.round(padRect.h)}
+                </div>
+              </div>
+            )}
             <div
               className="absolute border-2 border-dashed border-cyan-400"
               style={{
@@ -683,6 +727,7 @@ export const CropEditorModal: React.FC<Props> = ({ isOpen, onClose, datasetName,
                 natW={im.width}
                 natH={im.height}
                 rect={r}
+                padRect={expandRect(r, padPx, outputSize, outputSize, im.width, im.height)}
                 lockSquare={shape === 'square' || !resized[im.path]}
                 showEdges={shape === 'padded'}
                 outLabel={`${outputSize}²`}
