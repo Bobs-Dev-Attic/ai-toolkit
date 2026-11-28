@@ -38,7 +38,7 @@ interface Props {
 // The cropped-output resolution presets (final pixel size of each crop).
 const SIZE_PRESETS = [512, 768, 1024, 2048];
 const PAD_MIN = 0;
-const PAD_MAX = 50;
+const PAD_MAX = 1024;
 const MIN_SIZE = 16;
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
@@ -638,7 +638,7 @@ export const CropEditorModal: React.FC<Props> = ({ isOpen, onClose, datasetName,
                 value={padPx}
                 onChange={e => setPadPx(clamp(parseInt(e.target.value, 10) || 0, PAD_MIN, PAD_MAX))}
                 disabled={busy}
-                className="w-14 rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs tabular-nums"
+                className="w-16 rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5 text-xs tabular-nums"
               />
               <span className="text-gray-500">px</span>
             </label>
