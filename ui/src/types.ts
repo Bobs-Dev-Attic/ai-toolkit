@@ -259,6 +259,9 @@ export interface SampleConfig {
   num_frames: number;
   fps: number;
   duration?: number;
+  // Opt-in: log how much samples resemble the dataset as a training metric.
+  likeness?: boolean;
+  likeness_clip?: boolean;
 }
 
 export interface LoggingConfig {

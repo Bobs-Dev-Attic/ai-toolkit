@@ -1792,6 +1792,30 @@ export default function SimpleJob({
                       }}
                     />
                   </div>
+                  <div>
+                    <Checkbox
+                      label="Measure Likeness vs Dataset"
+                      className="pt-1"
+                      checked={jobConfig.config.process[0].sample.likeness || false}
+                      onChange={value => {
+                        setJobConfig(value, 'config.process[0].sample.likeness');
+                        if (!value) setJobConfig(false, 'config.process[0].sample.likeness_clip');
+                      }}
+                    />
+                    <div className="pl-6 text-[11px] text-gray-500 -mt-0.5">
+                      Logs how much each sample resembles your dataset (ArcFace face identity), on CPU. Opt-in.
+                    </div>
+                  </div>
+                  {jobConfig.config.process[0].sample.likeness && (
+                    <div>
+                      <Checkbox
+                        label="…also CLIP visual match (downloads ~350MB once)"
+                        className="pt-1 pl-6"
+                        checked={jobConfig.config.process[0].sample.likeness_clip || false}
+                        onChange={value => setJobConfig(value, 'config.process[0].sample.likeness_clip')}
+                      />
+                    </div>
+                  )}
                 </FormGroup>
               </div>
             </div>

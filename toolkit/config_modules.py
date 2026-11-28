@@ -118,7 +118,15 @@ class SampleConfig:
         self.samples = [SampleItem(self, **item) for item in raw_samples]
         # only for models that support it, (qwen image edit 2509 for now)
         self.do_cfg_norm: bool = kwargs.get('do_cfg_norm', False)
-        
+
+        # Live "likeness" metric: after each sample cycle, measure how much the
+        # generated samples resemble the training dataset (ArcFace face identity
+        # + optional CLIP) and log it as a metric alongside loss. Opt-in and CPU
+        # by default so it never steals VRAM from training. `likeness_clip` adds
+        # the general CLIP signal (one-time ~350MB download) on top of face.
+        self.likeness: bool = kwargs.get('likeness', False)
+        self.likeness_clip: bool = kwargs.get('likeness_clip', False)
+
     @property
     def prompts(self):
         # for backwards compatibility as this is checked for length frequently

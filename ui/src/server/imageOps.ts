@@ -13,6 +13,7 @@ export type ImageOpScript =
   | 'remove_background.py'
   | 'remove_watermark.py'
   | 'upscale_images.py'
+  | 'enhance_images.py'
   | 'auto_crop.py';
 
 export interface SpawnImageOpArgs {
@@ -27,6 +28,8 @@ export interface SpawnImageOpArgs {
   skipImageList?: boolean;
   /** Dataset folder (already resolved + validated). Used to constrain image paths to its tree. */
   datasetFolder?: string;
+  /** Extra temp files the caller created (e.g. a rects JSON). Deleted when the stream closes. */
+  cleanupPaths?: string[];
 }
 
 export function isSubPath(parent: string, child: string): boolean {
@@ -75,7 +78,7 @@ export function filterImagesWithinFolder(images: unknown, datasetFolder: string)
  * fallback, client-abort handling.
  */
 export function spawnImageOpStream(opts: SpawnImageOpArgs): Response {
-  const { request, script, images, extraArgs = [], skipImageList, datasetFolder } = opts;
+  const { request, script, images, extraArgs = [], skipImageList, datasetFolder, cleanupPaths = [] } = opts;
 
   const scriptPath = path.join(TOOLKIT_ROOT, 'scripts', script);
   const scriptArgs: string[] = [scriptPath];
@@ -120,6 +123,13 @@ export function spawnImageOpStream(opts: SpawnImageOpArgs): Response {
             // best effort
           }
           tempListPath = null;
+        }
+        for (const p of cleanupPaths) {
+          try {
+            fs.unlinkSync(p);
+          } catch {
+            // best effort
+          }
         }
       };
 

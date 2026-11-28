@@ -196,3 +196,6 @@ testing/.model_test_outputs
 testing/.engine_test_outputs
 testing/.*
 /issue_review
+# Local DB backups (not for version control)
+aitk_db.backup-*
+aitk_db.db.bak-*

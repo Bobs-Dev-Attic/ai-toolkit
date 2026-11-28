@@ -150,6 +150,8 @@ class BaseSDTrainProcess(BaseTrainProcess):
         self.datasets = None
         self.datasets_reg = None
         self.dataset_configs: List[DatasetConfig] = []
+        # Lazily-built scorer for the optional live "likeness" sample metric.
+        self.likeness_scorer = None
         self.params = []
         
         # add dataset text embedding cache to their config
@@ -387,7 +389,60 @@ class BaseSDTrainProcess(BaseTrainProcess):
 
         if self.ema is not None:
             self.ema.train()
+
+        # Optional: measure how much these samples resemble the dataset and log
+        # it as a metric alongside loss. Never allowed to break a training run.
+        if step is not None and getattr(sample_config, 'likeness', False):
+            try:
+                self._log_likeness(sample_folder, step, sample_config)
+            except Exception as e:
+                print_acc(f"likeness: skipped ({type(e).__name__}: {e})")
+
         print_acc("") # add a line break
+
+    def _log_likeness(self, sample_folder, step, sample_config):
+        # Main-process-only (sample() already guarantees this). Scores the
+        # samples just written for `step` against the (non-reg) dataset folders
+        # on CPU, and logs mean face/CLIP similarity to the metric writer.
+        if self.writer is None:
+            return
+        step_tag = f"__{str(step).zfill(9)}_"
+        try:
+            sample_paths = [
+                os.path.join(sample_folder, f)
+                for f in os.listdir(sample_folder)
+                if step_tag in f and f.lower().endswith(('.jpg', '.jpeg', '.png', '.webp'))
+            ]
+        except FileNotFoundError:
+            return
+        if not sample_paths:
+            return
+
+        if self.likeness_scorer is None:
+            dataset_dirs = [
+                dc.folder_path
+                for dc in self.dataset_configs
+                if getattr(dc, 'folder_path', None) and not getattr(dc, 'is_reg', False)
+            ]
+            dataset_dirs = list(dict.fromkeys(dataset_dirs))
+            if not dataset_dirs:
+                return
+            from toolkit.likeness import LikenessScorer
+            self.likeness_scorer = LikenessScorer(
+                dataset_dirs=dataset_dirs,
+                device='cpu',  # keep off the training GPU
+                use_clip=bool(getattr(sample_config, 'likeness_clip', False)),
+                log=lambda m: print_acc(m),
+            )
+
+        result = self.likeness_scorer.score_images(sorted(sample_paths))
+        if result.get('face') is not None:
+            self.writer.add_scalar('likeness/face', result['face'], step)
+        if result.get('clip') is not None:
+            self.writer.add_scalar('likeness/clip', result['clip'], step)
+        face_s = f"{result['face']:.3f}" if result.get('face') is not None else '—'
+        clip_s = f"{result['clip']:.3f}" if result.get('clip') is not None else '—'
+        print_acc(f"likeness @ step {step}: face {face_s}  clip {clip_s}")
 
     def update_training_metadata(self):
         o_dict = OrderedDict({

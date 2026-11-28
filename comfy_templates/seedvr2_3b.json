@@ -1,0 +1,37 @@
+{
+  "1": {
+    "class_type": "LoadImage",
+    "inputs": { "image": "PLACEHOLDER.png" },
+    "_meta": { "title": "INPUT" }
+  },
+  "2": {
+    "class_type": "SeedVR2LoadDiTModel",
+    "inputs": { "model": "seedvr2_ema_3b_fp8_e4m3fn.safetensors", "device": "cuda:0" },
+    "_meta": { "title": "DiT" }
+  },
+  "3": {
+    "class_type": "SeedVR2LoadVAEModel",
+    "inputs": { "model": "ema_vae_fp16.safetensors", "device": "cuda:0" },
+    "_meta": { "title": "VAE" }
+  },
+  "4": {
+    "class_type": "SeedVR2VideoUpscaler",
+    "inputs": {
+      "image": ["1", 0],
+      "dit": ["2", 0],
+      "vae": ["3", 0],
+      "seed": 42,
+      "resolution": 1080,
+      "max_resolution": 0,
+      "batch_size": 1,
+      "uniform_batch_size": false,
+      "color_correction": "lab"
+    },
+    "_meta": { "title": "SeedVR2 Upscale" }
+  },
+  "5": {
+    "class_type": "SaveImage",
+    "inputs": { "images": ["4", 0], "filename_prefix": "aitk" },
+    "_meta": { "title": "OUTPUT" }
+  }
+}

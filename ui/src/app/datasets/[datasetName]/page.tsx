@@ -13,8 +13,6 @@ import {
   LuImageUpscale,
   LuScissors,
   LuEraser,
-  LuChevronDown,
-  LuChevronUp,
   LuRefreshCw,
   LuLayoutGrid,
   LuCrop,
@@ -25,6 +23,7 @@ import DatasetImageCard from '@/components/DatasetImageCard';
 import { Button } from '@headlessui/react';
 import AddImagesModal, { openImagesModal, useOpenImagesModalOnDrag } from '@/components/AddImagesModal';
 import { Modal } from '@/components/Modal';
+import { CropEditorModal, type CropImage } from '@/components/CropEditorModal';
 import { openConfirm } from '@/components/ConfirmModal';
 import { TopBar, MainContent } from '@/components/layout';
 import { apiClient } from '@/utils/api';
@@ -106,6 +105,66 @@ interface UpscaleOptions {
   outputMode: 'replace' | 'sidecar';
 }
 
+interface EnhanceOptions {
+  model: string;
+  device: 'auto' | 'cpu' | 'cuda';
+  maxSide: number;
+  outputMode: 'replace' | 'sidecar';
+}
+
+interface EnhanceEstCoeff {
+  per_mp: number;
+  per_image: number;
+  load: number;
+}
+interface EnhanceModel {
+  id: string;
+  label: string;
+  tier: 'general' | 'face' | 'diffusion';
+  type: 'spandrel_sr' | 'spandrel_face' | 'comfyui';
+  scale: number;
+  vram_gb: number;
+  est: { cpu: EnhanceEstCoeff | null; gpu: EnhanceEstCoeff | null };
+  desc: string;
+}
+
+const ENHANCE_TIER_LABELS: Record<EnhanceModel['tier'], string> = {
+  general: 'General super-resolution',
+  face: 'Face restoration',
+  diffusion: 'Diffusion (via ComfyUI)',
+};
+
+// Estimate processing seconds from selected image dimensions + the model's
+// per-device coefficients. Images with unknown dimensions are assumed ~1 MP.
+function estimateEnhanceSeconds(
+  model: EnhanceModel | undefined,
+  device: EnhanceOptions['device'],
+  dims: { width?: number; height?: number }[],
+): number | null {
+  if (!model) return null;
+  // 'auto' assumes GPU (the common case for dataset prep); diffusion is GPU-only.
+  const bucket = device === 'cpu' ? 'cpu' : 'gpu';
+  const coeff = model.est[bucket];
+  if (!coeff) return null; // e.g. CPU unsupported for diffusion
+  let total = coeff.load;
+  for (const d of dims) {
+    const mp = d.width && d.height ? (d.width * d.height) / 1_000_000 : 1;
+    total += coeff.per_mp * mp + coeff.per_image;
+  }
+  return total;
+}
+
+function formatEnhanceEta(seconds: number | null): string {
+  if (seconds == null) return 'n/a';
+  const s = Math.max(1, Math.round(seconds));
+  if (s < 60) return `~${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `~${m}m ${String(rem).padStart(2, '0')}s`;
+  const h = Math.floor(m / 60);
+  return `~${h}h ${String(m % 60).padStart(2, '0')}m`;
+}
+
 type RenameDelimiter = 'underscore' | 'hyphen' | 'space' | 'dot' | 'none';
 
 interface RenameOptions {
@@ -123,25 +182,12 @@ const DELIM_CHAR: Record<RenameDelimiter, string> = {
   none: '',
 };
 
-interface AutoCropOptions {
-  target: 'face' | 'upper_body' | 'torso' | 'person';
-  padding: number;
-  outputSizeMode: 'none' | 'square' | 'exact';
-  squareSize: number;
-  exactWidth: number;
-  exactHeight: number;
-  fit: 'fit' | 'cover' | 'pad' | 'stretch';
-  padColor: string;
-  outputMode: 'replace' | 'sidecar';
-  minConfidence: number;
-  torsoTightness: 'tight' | 'medium' | 'wide';
-}
-
 const MODEL_DOWNLOAD_LABELS: Record<string, string> = {
   caption: 'Downloading BLIP captioning model (one-time)',
   removeBackground: 'Downloading background-removal model (one-time)',
   removeWatermark: 'Downloading detection + inpainting models (one-time)',
   upscale: 'Downloading Real-ESRGAN upscaler (one-time)',
+  enhance: 'Downloading enhancement model (one-time)',
   autoCrop: 'Downloading detection model (one-time)',
   resize: '',
 };
@@ -152,6 +198,7 @@ const OPERATION_LABELS: Record<string, string> = {
   removeBackground: 'Removing background',
   removeWatermark: 'Removing text / watermarks',
   upscale: 'Upscaling',
+  enhance: 'Enhancing images',
   autoCrop: 'Auto-cropping',
 };
 
@@ -177,9 +224,26 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
     }
   }, [gridCols]);
 
+  // Load the enhancer model catalog once (labels, tiers, time-estimate coeffs).
+  useEffect(() => {
+    let cancelled = false;
+    apiClient
+      .get('/api/datasets/enhance')
+      .then(r => r.data?.models as EnhanceModel[])
+      .then(models => {
+        if (!cancelled && Array.isArray(models)) setEnhanceCatalog(models);
+      })
+      .catch(() => {
+        /* catalog stays empty; Enhance button still opens with a notice */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Single active op slot - we serialize ops so the progress UI is unambiguous.
   const [activeOp, setActiveOp] = useState<
-    null | 'caption' | 'resize' | 'removeBackground' | 'removeWatermark' | 'upscale' | 'autoCrop'
+    null | 'caption' | 'resize' | 'removeBackground' | 'removeWatermark' | 'upscale' | 'enhance' | 'autoCrop'
   >(null);
   const [progress, setProgress] = useState<OpProgress>(INITIAL_PROGRESS);
   const [opMessage, setOpMessage] = useState('');
@@ -191,7 +255,7 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
   const [removeWatermarkOpen, setRemoveWatermarkOpen] = useState(false);
   const [upscaleOpen, setUpscaleOpen] = useState(false);
   const [autoCropOpen, setAutoCropOpen] = useState(false);
-  const [captionAdvancedOpen, setCaptionAdvancedOpen] = useState(false);
+  const [captionOpen, setCaptionOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [renameOpts, setRenameOpts] = useState<RenameOptions>({
@@ -237,18 +301,13 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
     maxSide: 2048,
     outputMode: 'sidecar',
   });
-  const [autoCropOpts, setAutoCropOpts] = useState<AutoCropOptions>({
-    target: 'face',
-    padding: 0.2,
-    outputSizeMode: 'square',
-    squareSize: 512,
-    exactWidth: 512,
-    exactHeight: 512,
-    fit: 'cover',
-    padColor: 'black',
+  const [enhanceOpen, setEnhanceOpen] = useState(false);
+  const [enhanceCatalog, setEnhanceCatalog] = useState<EnhanceModel[]>([]);
+  const [enhanceOpts, setEnhanceOpts] = useState<EnhanceOptions>({
+    model: 'realesrgan_x4plus',
+    device: 'auto',
+    maxSide: 2048,
     outputMode: 'sidecar',
-    minConfidence: 0.4,
-    torsoTightness: 'medium',
   });
 
   const refreshImageList = useCallback(
@@ -300,8 +359,41 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
     () => imgList.map(i => i.img_path).filter(p => selected.has(p)),
     [imgList, selected],
   );
+  // Selected still-images (with pixel dims) for the interactive crop editor.
+  const cropImages = useMemo<CropImage[]>(
+    () =>
+      imgList
+        .filter(
+          i =>
+            selected.has(i.img_path) &&
+            /\.(jpe?g|png|webp)$/i.test(i.img_path) &&
+            !!i.width &&
+            !!i.height,
+        )
+        .map(i => ({ path: i.img_path, width: i.width as number, height: i.height as number })),
+    [imgList, selected],
+  );
   const isBusy = activeOp !== null;
   const hasSelection = selectedArray.length > 0;
+
+  // Derived values for the Enhance modal (selected model + live time estimate).
+  const enhanceModel = useMemo(
+    () => enhanceCatalog.find(m => m.id === enhanceOpts.model),
+    [enhanceCatalog, enhanceOpts.model],
+  );
+  const enhanceSelectedDims = useMemo(
+    () => imgList.filter(i => selected.has(i.img_path)).map(i => ({ width: i.width, height: i.height })),
+    [imgList, selected],
+  );
+  const enhanceEta = useMemo(
+    () => estimateEnhanceSeconds(enhanceModel, enhanceOpts.device, enhanceSelectedDims),
+    [enhanceModel, enhanceOpts.device, enhanceSelectedDims],
+  );
+  const enhanceByTier = useMemo(() => {
+    const groups: Record<string, EnhanceModel[]> = {};
+    for (const m of enhanceCatalog) (groups[m.tier] ||= []).push(m);
+    return groups;
+  }, [enhanceCatalog]);
 
   const toggleSelect = (imgPath: string) => {
     setSelected(prev => {
@@ -320,7 +412,7 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
    * The op label determines what's shown in the progress bar.
    */
   const runStreamingOp = async (
-    op: 'caption' | 'resize' | 'removeBackground' | 'removeWatermark' | 'upscale' | 'autoCrop',
+    op: 'caption' | 'resize' | 'removeBackground' | 'removeWatermark' | 'upscale' | 'enhance' | 'autoCrop',
     endpoint: string,
     payload: object,
   ) => {
@@ -500,12 +592,12 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
     });
   };
 
-  const runAutoCrop = async () => {
-    setAutoCropOpen(false);
-    await runStreamingOp('autoCrop', '/api/datasets/autoCrop', {
+  const runEnhance = async () => {
+    setEnhanceOpen(false);
+    await runStreamingOp('enhance', '/api/datasets/enhance', {
       datasetName,
       images: selectedArray,
-      ...autoCropOpts,
+      ...enhanceOpts,
     });
   };
 
@@ -689,90 +781,18 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
       <MainContent>
         {status === 'success' && imgList.length > 0 && (
           <div className="mb-3 flex flex-col gap-3 rounded-lg border border-gray-700 bg-gray-900/60 p-3 text-gray-100">
-            {/* Top row: caption controls */}
-            <div className="flex flex-col gap-2 md:flex-row md:items-center">
-              <div className="flex min-w-0 flex-1 items-center gap-3">
-                <LuSparkles className="h-5 w-5 shrink-0 text-cyan-300" />
-                <input
-                  className="min-w-0 flex-1 rounded-md border border-gray-700 bg-gray-950 px-3 py-2 text-sm outline-none focus:border-cyan-400"
-                  value={captionOpts.triggerWord}
-                  onChange={e => setCaptionOpts(o => ({ ...o, triggerWord: e.target.value }))}
-                  placeholder="Optional trigger word"
-                  disabled={isBusy}
-                />
-                <label className="flex shrink-0 items-center gap-2 text-sm text-gray-300">
-                  <input
-                    type="checkbox"
-                    checked={captionOpts.overwrite}
-                    onChange={e => setCaptionOpts(o => ({ ...o, overwrite: e.target.checked }))}
-                    disabled={isBusy || hasSelection}
-                  />
-                  Overwrite
-                </label>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <Button
-                  className="flex items-center justify-center gap-2 rounded-md bg-cyan-700 px-3 py-2 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
-                  onClick={() => runCaption(hasSelection)}
-                  disabled={isBusy}
-                >
-                  {isBusy ? <LuLoader className="h-4 w-4 animate-spin" /> : <LuSparkles className="h-4 w-4" />}
-                  {hasSelection ? `Caption ${selectedArray.length} selected` : 'Generate Captions'}
-                </Button>
-                <Button
-                  className="flex items-center justify-center gap-1 rounded-md border border-gray-600 px-2 py-2 text-xs text-gray-200 hover:bg-gray-800"
-                  onClick={() => setCaptionAdvancedOpen(v => !v)}
-                  disabled={isBusy}
-                  title="Advanced caption options"
-                >
-                  {captionAdvancedOpen ? <LuChevronUp className="h-3 w-3" /> : <LuChevronDown className="h-3 w-3" />}
-                  Advanced
-                </Button>
-              </div>
-            </div>
-
-            {captionAdvancedOpen && (
-              <div className="grid grid-cols-1 gap-3 rounded-md border border-gray-700 bg-gray-950/40 p-3 text-sm md:grid-cols-3">
-                <label className="flex flex-col gap-1">
-                  <span className="text-gray-300">Style</span>
-                  <select
-                    className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                    value={captionOpts.style}
-                    onChange={e => setCaptionOpts(o => ({ ...o, style: e.target.value as CaptionStyle }))}
-                    disabled={isBusy}
-                  >
-                    <option value="short">Short (~10 words)</option>
-                    <option value="standard">Standard</option>
-                    <option value="detailed">Detailed</option>
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-gray-300">Conditional prompt (optional)</span>
-                  <input
-                    className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                    value={captionOpts.prompt}
-                    onChange={e => setCaptionOpts(o => ({ ...o, prompt: e.target.value }))}
-                    placeholder="e.g. a photograph of"
-                    disabled={isBusy}
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-gray-300">Repetition penalty ({captionOpts.repetitionPenalty.toFixed(2)})</span>
-                  <input
-                    type="range"
-                    min={1.0}
-                    max={2.0}
-                    step={0.05}
-                    value={captionOpts.repetitionPenalty}
-                    onChange={e => setCaptionOpts(o => ({ ...o, repetitionPenalty: parseFloat(e.target.value) }))}
-                    disabled={isBusy}
-                  />
-                </label>
-              </div>
-            )}
-
             {/* Bulk-action bar */}
             <div className="flex flex-wrap items-center gap-2 border-t border-gray-700 pt-3 text-sm">
+              <Button
+                className="flex items-center gap-1.5 rounded-md bg-cyan-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-600 disabled:cursor-not-allowed disabled:opacity-60"
+                onClick={() => setCaptionOpen(true)}
+                disabled={isBusy}
+                title="Generate captions"
+              >
+                {isBusy ? <LuLoader className="h-3.5 w-3.5 animate-spin" /> : <LuSparkles className="h-3.5 w-3.5" />}
+                Caption…
+              </Button>
+              <span className="mx-1 h-5 w-px bg-gray-700" />
               <span className="mr-1 text-gray-400">{selectionLabel}</span>
               <Button
                 className="rounded-md border border-gray-600 px-2 py-1.5 text-xs text-gray-200 hover:bg-gray-800 disabled:opacity-60"
@@ -839,11 +859,19 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
               </Button>
               <Button
                 className="flex items-center gap-1 rounded-md border border-gray-600 px-2 py-1.5 text-xs text-gray-200 hover:bg-gray-800 disabled:opacity-60"
+                onClick={() => setEnhanceOpen(true)}
+                disabled={isBusy || !hasSelection}
+              >
+                <LuSparkles className="h-3.5 w-3.5" />
+                Enhance…
+              </Button>
+              <Button
+                className="flex items-center gap-1 rounded-md border border-gray-600 px-2 py-1.5 text-xs text-gray-200 hover:bg-gray-800 disabled:opacity-60"
                 onClick={() => setAutoCropOpen(true)}
                 disabled={isBusy || !hasSelection}
               >
                 <LuCrop className="h-3.5 w-3.5" />
-                Auto-Crop…
+                Crop…
               </Button>
               <span className="ml-auto" />
               <div className="flex items-center gap-1.5 rounded-md border border-gray-600 px-2 py-1 text-xs text-gray-200">
@@ -922,6 +950,99 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
       </MainContent>
       <AddImagesModal />
       {FloatingProgress}
+
+      {/* Caption modal */}
+      <Modal isOpen={captionOpen} onClose={() => setCaptionOpen(false)} title="Generate captions" size="md">
+        <div className="flex flex-col gap-3 text-sm text-gray-200">
+          <div className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-xs text-gray-400">
+            Captions {hasSelection ? `the ${selectedArray.length} selected image${selectedArray.length === 1 ? '' : 's'}` : `all ${captionableImages.length} image${captionableImages.length === 1 ? '' : 's'}`} using BLIP, writing a matching <span className="font-mono">.txt</span> next to each.
+          </div>
+
+          <label className="flex flex-col gap-1">
+            <span className="text-gray-300">Trigger word (optional)</span>
+            <input
+              className="rounded-md border border-gray-700 bg-gray-950 px-3 py-2 outline-none focus:border-cyan-400"
+              value={captionOpts.triggerWord}
+              onChange={e => setCaptionOpts(o => ({ ...o, triggerWord: e.target.value }))}
+              placeholder="Optional trigger word"
+              disabled={isBusy}
+              autoFocus
+            />
+          </label>
+
+          <label className="flex items-center gap-2 text-gray-300">
+            <input
+              type="checkbox"
+              checked={captionOpts.overwrite}
+              onChange={e => setCaptionOpts(o => ({ ...o, overwrite: e.target.checked }))}
+              disabled={isBusy || hasSelection}
+            />
+            Overwrite existing captions
+            {hasSelection && <span className="text-xs text-gray-500">(selected images are always overwritten)</span>}
+          </label>
+
+          {/* Advanced fields */}
+          <div className="mt-1 text-[11px] uppercase tracking-wide text-gray-500">Advanced</div>
+          <div className="grid grid-cols-1 gap-3 rounded-md border border-gray-700 bg-gray-950/40 p-3 md:grid-cols-3">
+            <label className="flex flex-col gap-1">
+              <span className="text-gray-300">Style</span>
+              <select
+                className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                value={captionOpts.style}
+                onChange={e => setCaptionOpts(o => ({ ...o, style: e.target.value as CaptionStyle }))}
+                disabled={isBusy}
+              >
+                <option value="short">Short (~10 words)</option>
+                <option value="standard">Standard</option>
+                <option value="detailed">Detailed</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-gray-300">Conditional prompt (optional)</span>
+              <input
+                className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                value={captionOpts.prompt}
+                onChange={e => setCaptionOpts(o => ({ ...o, prompt: e.target.value }))}
+                placeholder="e.g. a photograph of"
+                disabled={isBusy}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="text-gray-300">Repetition penalty ({captionOpts.repetitionPenalty.toFixed(2)})</span>
+              <input
+                type="range"
+                min={1.0}
+                max={2.0}
+                step={0.05}
+                value={captionOpts.repetitionPenalty}
+                onChange={e => setCaptionOpts(o => ({ ...o, repetitionPenalty: parseFloat(e.target.value) }))}
+                disabled={isBusy}
+              />
+            </label>
+          </div>
+
+          <div className="mt-2 flex justify-end gap-2">
+            <Button
+              className="rounded-md border border-gray-600 px-3 py-1.5 text-sm text-gray-200 hover:bg-gray-800"
+              onClick={() => setCaptionOpen(false)}
+              disabled={isBusy}
+            >
+              Cancel
+            </Button>
+            <Button
+              className="flex items-center gap-1.5 rounded-md bg-cyan-700 px-3 py-1.5 text-sm font-medium text-white disabled:cursor-not-allowed disabled:opacity-60"
+              onClick={() => {
+                setCaptionOpen(false);
+                runCaption(hasSelection);
+              }}
+              disabled={isBusy || captionableImages.length === 0}
+            >
+              {isBusy ? <LuLoader className="h-4 w-4 animate-spin" /> : <LuSparkles className="h-4 w-4" />}
+              {hasSelection ? `Caption ${selectedArray.length} selected` : 'Generate captions'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Rename modal */}
       <Modal isOpen={renameOpen} onClose={() => setRenameOpen(false)} title="Rename selected files" size="md">
@@ -1410,153 +1531,128 @@ export default function DatasetPage({ params }: { params: { datasetName: string 
         </div>
       </Modal>
 
-      {/* Auto-Crop modal */}
-      <Modal isOpen={autoCropOpen} onClose={() => setAutoCropOpen(false)} title="Auto-Crop" size="md">
+      {/* Enhance modal */}
+      <Modal isOpen={enhanceOpen} onClose={() => setEnhanceOpen(false)} title="Enhance images" size="md">
         <div className="flex flex-col gap-3 text-sm text-gray-200">
-          <label className="flex flex-col gap-1">
-            <span className="text-gray-300">Body part to crop around</span>
-            <select
-              className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-              value={autoCropOpts.target}
-              onChange={e => setAutoCropOpts(o => ({ ...o, target: e.target.value as AutoCropOptions['target'] }))}
-            >
-              <option value="face">Face (default)</option>
-              <option value="upper_body">Upper body (head + torso)</option>
-              <option value="torso">Torso (no head)</option>
-              <option value="person">Person (full body)</option>
-            </select>
-          </label>
-          {autoCropOpts.target === 'torso' && (
-            <label className="flex flex-col gap-1">
-              <span className="text-gray-300">Torso tightness</span>
-              <select
-                className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                value={autoCropOpts.torsoTightness}
-                onChange={e =>
-                  setAutoCropOpts(o => ({
-                    ...o,
-                    torsoTightness: e.target.value as AutoCropOptions['torsoTightness'],
-                  }))
-                }
-              >
-                <option value="tight">Tight (shoulders + upper chest)</option>
-                <option value="medium">Medium (chest down to mid-torso)</option>
-                <option value="wide">Wide (down to hip area)</option>
-              </select>
-            </label>
-          )}
-          <label className="flex flex-col gap-1">
-            <span className="text-gray-300">
-              Padding around detection ({Math.round(autoCropOpts.padding * 100)}%)
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={autoCropOpts.padding}
-              onChange={e => setAutoCropOpts(o => ({ ...o, padding: parseFloat(e.target.value) }))}
-            />
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="text-gray-300">Output size</span>
-            <select
-              className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-              value={autoCropOpts.outputSizeMode}
-              onChange={e =>
-                setAutoCropOpts(o => ({ ...o, outputSizeMode: e.target.value as AutoCropOptions['outputSizeMode'] }))
-              }
-            >
-              <option value="none">Square crop, native size (no resize)</option>
-              <option value="square">Square at N px</option>
-              <option value="exact">Exact W × H (rectangular)</option>
-            </select>
-          </label>
-          {autoCropOpts.outputSizeMode === 'square' && (
-            <label className="flex flex-col gap-1">
-              <span className="text-gray-300">Square size (px)</span>
-              <div className="flex items-center gap-2">
+          {enhanceCatalog.length === 0 ? (
+            <p className="rounded-md bg-amber-950/40 px-2 py-1.5 text-xs text-amber-100">
+              Could not load the enhancer catalog. Make sure the backend is running and reachable.
+            </p>
+          ) : (
+            <>
+              <label className="flex flex-col gap-1">
+                <span className="text-gray-300">Model</span>
+                <select
+                  className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                  value={enhanceOpts.model}
+                  onChange={e => setEnhanceOpts(o => ({ ...o, model: e.target.value }))}
+                >
+                  {(['general', 'face', 'diffusion'] as const).map(tier =>
+                    enhanceByTier[tier]?.length ? (
+                      <optgroup key={tier} label={ENHANCE_TIER_LABELS[tier]}>
+                        {enhanceByTier[tier].map(m => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                            {m.scale > 1 ? ` (×${m.scale})` : ''}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ) : null,
+                  )}
+                </select>
+              </label>
+              {enhanceModel && <p className="text-xs text-gray-400 -mt-1">{enhanceModel.desc}</p>}
+
+              <label className="flex flex-col gap-1">
+                <span className="text-gray-300">Device</span>
+                <select
+                  className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                  value={enhanceOpts.device}
+                  onChange={e => setEnhanceOpts(o => ({ ...o, device: e.target.value as EnhanceOptions['device'] }))}
+                  disabled={enhanceModel?.type === 'comfyui'}
+                >
+                  <option value="auto">Auto (GPU if available)</option>
+                  <option value="cuda">GPU (CUDA)</option>
+                  <option value="cpu">CPU (slow for SR; won&apos;t touch training VRAM)</option>
+                </select>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-gray-300">Cap longest side at (px, 0 = no cap)</span>
                 <input
                   type="number"
-                  className="w-full rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                  value={autoCropOpts.squareSize}
-                  onChange={e => setAutoCropOpts(o => ({ ...o, squareSize: parseInt(e.target.value) || 0 }))}
+                  className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                  value={enhanceOpts.maxSide}
+                  onChange={e => setEnhanceOpts(o => ({ ...o, maxSide: parseInt(e.target.value) || 0 }))}
                 />
-                <div className="flex shrink-0 gap-1">
-                  {[256, 512, 768, 1024].map(p => (
-                    <Button
-                      key={p}
-                      className="rounded border border-gray-600 px-2 py-1 text-xs hover:bg-gray-800"
-                      onClick={() => setAutoCropOpts(o => ({ ...o, squareSize: p }))}
-                    >
-                      {p}
-                    </Button>
-                  ))}
-                </div>
+              </label>
+
+              <label className="flex flex-col gap-1">
+                <span className="text-gray-300">Save as</span>
+                <select
+                  className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
+                  value={enhanceOpts.outputMode}
+                  onChange={e => setEnhanceOpts(o => ({ ...o, outputMode: e.target.value as EnhanceOptions['outputMode'] }))}
+                >
+                  <option value="sidecar">Sidecar (&lt;name&gt;.&lt;model&gt;.png next to original)</option>
+                  <option value="replace">Replace original (forces PNG extension)</option>
+                </select>
+              </label>
+
+              <div className="flex items-center justify-between rounded-md border border-gray-700 bg-gray-900/60 px-2 py-1.5 text-xs">
+                <span className="text-gray-400">
+                  Estimated time for {selectedArray.length} image{selectedArray.length === 1 ? '' : 's'}
+                </span>
+                <span className="font-mono text-gray-100">{formatEnhanceEta(enhanceEta)}</span>
               </div>
-            </label>
-          )}
-          {autoCropOpts.outputSizeMode === 'exact' && (
-            <>
-              <div className="grid grid-cols-2 gap-3">
-                <label className="flex flex-col gap-1">
-                  <span className="text-gray-300">Width</span>
-                  <input
-                    type="number"
-                    className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                    value={autoCropOpts.exactWidth}
-                    onChange={e => setAutoCropOpts(o => ({ ...o, exactWidth: parseInt(e.target.value) || 0 }))}
-                  />
-                </label>
-                <label className="flex flex-col gap-1">
-                  <span className="text-gray-300">Height</span>
-                  <input
-                    type="number"
-                    className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-                    value={autoCropOpts.exactHeight}
-                    onChange={e => setAutoCropOpts(o => ({ ...o, exactHeight: parseInt(e.target.value) || 0 }))}
-                  />
-                </label>
-              </div>
+              <p className="text-[11px] text-gray-500 -mt-1">
+                Rough estimate from image dimensions and model speed; actual time varies with hardware. The first run of a model
+                also downloads its weights.
+              </p>
+
+              {enhanceModel?.type === 'comfyui' && (
+                <p className="rounded-md bg-amber-950/40 px-2 py-1.5 text-xs text-amber-100">
+                  {enhanceModel.label} runs through your ComfyUI (must be running, with the matching workflow template installed).
+                  It uses ComfyUI&apos;s GPU regardless of the device setting.
+                </p>
+              )}
+              {enhanceModel?.tier === 'face' && (
+                <p className="rounded-md bg-sky-950/40 px-2 py-1.5 text-xs text-sky-100">
+                  Reconstructs detected faces only. Restoration can subtly shift identity — check likeness afterward.
+                </p>
+              )}
             </>
           )}
-          <label className="flex flex-col gap-1">
-            <span className="text-gray-300">Save as</span>
-            <select
-              className="rounded-md border border-gray-700 bg-gray-950 px-2 py-1.5"
-              value={autoCropOpts.outputMode}
-              onChange={e =>
-                setAutoCropOpts(o => ({ ...o, outputMode: e.target.value as AutoCropOptions['outputMode'] }))
-              }
-            >
-              <option value="sidecar">
-                Sidecar (&lt;name&gt;.crop.&lt;ext&gt; — auto-incremented on re-runs)
-              </option>
-              <option value="replace">Replace original</option>
-            </select>
-          </label>
-          <p className="rounded-md bg-amber-950/40 px-2 py-1.5 text-xs text-amber-100">
-            Uses the largest detected {autoCropOpts.target.replace('_', ' ')} per image. Images with no detection are
-            skipped. In sidecar mode, re-running auto-crop never overwrites — successive crops are saved as
-            &lt;name&gt;.crop.png, &lt;name&gt;.crop2.png, &lt;name&gt;.crop3.png… First face-target use will download a
-            ~280 MB detection model.
-          </p>
+
           <div className="mt-2 flex justify-end gap-2">
             <Button
               className="rounded-md border border-gray-600 px-3 py-1.5 text-sm text-gray-200 hover:bg-gray-800"
-              onClick={() => setAutoCropOpen(false)}
+              onClick={() => setEnhanceOpen(false)}
             >
               Cancel
             </Button>
             <Button
-              className="rounded-md bg-cyan-700 px-3 py-1.5 text-sm font-medium text-white"
-              onClick={runAutoCrop}
+              className="rounded-md bg-cyan-700 px-3 py-1.5 text-sm font-medium text-white disabled:opacity-60"
+              onClick={runEnhance}
+              disabled={enhanceCatalog.length === 0 || !enhanceModel}
             >
-              Auto-Crop {selectedArray.length}
+              Enhance {selectedArray.length}
             </Button>
           </div>
         </div>
       </Modal>
+
+      {/* Interactive crop editor */}
+      <CropEditorModal
+        isOpen={autoCropOpen}
+        onClose={() => setAutoCropOpen(false)}
+        datasetName={datasetName}
+        images={cropImages}
+        onApplied={() => {
+          refreshImageList(datasetName);
+          setReloadSignal(s => s + 1);
+        }}
+      />
     </>
   );
 }

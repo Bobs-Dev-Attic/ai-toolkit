@@ -434,6 +434,120 @@ def save_image(image: Image.Image, dest: Path, quality: int) -> None:
         image.save(dest)
 
 
+# --- explicit-rect apply ------------------------------------------------------
+
+
+def load_rects(path: Path) -> dict:
+    """Load the UI's crop rects, keyed by normalized image path."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    out: dict = {}
+    for entry in data if isinstance(data, list) else []:
+        img = entry.get("image")
+        if not img:
+            continue
+        key = os.path.normcase(os.path.normpath(str(img)))
+        out[key] = entry
+    return out
+
+
+def apply_rects(images: list[Path], rects_path: Path, args) -> None:
+    """Crop each image to the exact rectangle supplied by the UI editor.
+
+    Rects are in source pixels: {image, x, y, w, h, outW?, outH?}. When outW/outH
+    are present and differ from the crop size, the crop is resized to them.
+    """
+    rects = load_rects(rects_path)
+    total = len(images)
+    processed = 0
+
+    for index, image_path in enumerate(images):
+        emit({"type": "progress", "current": index + 1, "total": total, "image": str(image_path)})
+        try:
+            key = os.path.normcase(os.path.normpath(str(image_path)))
+            entry = rects.get(key)
+            if not entry:
+                emit({"type": "warning", "image": str(image_path), "message": "No crop rect provided"})
+                continue
+
+            with Image.open(image_path) as opened:
+                src = opened.convert("RGB")
+            img_w, img_h = src.size
+
+            x = int(round(float(entry.get("x", 0))))
+            y = int(round(float(entry.get("y", 0))))
+            w = int(round(float(entry.get("w", 0))))
+            h = int(round(float(entry.get("h", 0))))
+
+            # Clamp the rect inside the image.
+            x = max(0, min(x, img_w - 1))
+            y = max(0, min(y, img_h - 1))
+            w = max(1, min(w, img_w - x))
+            h = max(1, min(h, img_h - y))
+            if w < 4 or h < 4:
+                emit({"type": "warning", "image": str(image_path), "message": "Crop rect too small"})
+                continue
+
+            ow = int(float(entry.get("outW") or 0))
+            oh = int(float(entry.get("outH") or 0))
+
+            # Optional padding: expand the crop region outward to include MORE of
+            # the surrounding image (extra headroom/context around the subject),
+            # clamped to the image bounds — no black bars. `padPx` is expressed in
+            # OUTPUT pixels, so the result shows roughly `padPx` of additional real
+            # image on each side (the same geometry the old letterbox used, but
+            # filled with actual pixels instead of a border).
+            if entry.get("pad"):
+                pad_px = max(0, int(float(entry.get("padPx") or 0)))
+                if pad_px > 0:
+                    if ow > 0 and oh > 0:
+                        inner_w = max(1, ow - 2 * pad_px)
+                        inner_h = max(1, oh - 2 * pad_px)
+                        dx = round(pad_px * w / inner_w)
+                        dy = round(pad_px * h / inner_h)
+                    else:
+                        dx = dy = pad_px
+                    nw = w + 2 * dx
+                    nh = h + 2 * dy
+                    # Keep the expansion inside the image while preserving the
+                    # crop's aspect ratio (so the final resize doesn't distort).
+                    fit = min(1.0, img_w / nw, img_h / nh)
+                    nw = max(1, round(nw * fit))
+                    nh = max(1, round(nh * fit))
+                    cx = x + w / 2.0
+                    cy = y + h / 2.0
+                    x = max(0, min(int(round(cx - nw / 2.0)), img_w - nw))
+                    y = max(0, min(int(round(cy - nh / 2.0)), img_h - nh))
+                    w, h = nw, nh
+
+            cropped = src.crop((x, y, x + w, y + h))
+
+            if ow > 0 and oh > 0 and (ow, oh) != (cropped.width, cropped.height):
+                cropped = cropped.resize((ow, oh), Image.LANCZOS)
+
+            if args.output_mode == "sidecar":
+                dest = next_available_sidecar(
+                    image_path.with_name(f"{image_path.stem}.crop{image_path.suffix}")
+                )
+            else:
+                dest = image_path
+
+            save_image(cropped, dest, args.quality)
+            processed += 1
+            emit(
+                {
+                    "type": "result",
+                    "image": str(image_path),
+                    "newPath": str(dest),
+                    "width": cropped.width,
+                    "height": cropped.height,
+                }
+            )
+        except Exception as exc:
+            emit({"type": "warning", "image": str(image_path), "message": str(exc)})
+
+    emit({"type": "done", "processed": processed, "total": total})
+
+
 # --- main ---------------------------------------------------------------------
 
 
@@ -458,11 +572,28 @@ def main() -> None:
         default="medium",
         help="Only used when --target=torso. Controls how much of the torso below the head is included.",
     )
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Detect only: emit a suggested crop rect per image (no files written).",
+    )
+    parser.add_argument(
+        "--rects",
+        default=None,
+        help="Path to a JSON file of explicit crop rects. When given, detection is "
+        "skipped and each listed image is cropped to its rect exactly.",
+    )
     args = parser.parse_args()
 
     images = load_image_list(Path(args.image_list))
     if not images:
         emit({"type": "done", "processed": 0, "total": 0})
+        return
+
+    # Explicit-rect mode: the UI's crop editor sends the exact pixel rectangle
+    # for each image. No detection or model download needed.
+    if args.rects:
+        apply_rects(images, Path(args.rects), args)
         return
 
     pad_color = parse_color(args.pad_color)
@@ -555,6 +686,46 @@ def main() -> None:
                 people = detect_people(yolo_model, src)
                 people = [b for b in people if b[4] >= args.min_confidence]
                 box5 = pick_largest(people)
+
+            # Preview mode: emit a suggested rect (source pixels) and move on.
+            # The UI draws it as an adjustable dashed box; nothing is written.
+            if args.preview:
+                if box5 is None:
+                    side = min(img_w, img_h)
+                    rx = (img_w - side) // 2
+                    ry = (img_h - side) // 2
+                    emit(
+                        {
+                            "type": "rect",
+                            "image": str(image_path),
+                            "x": rx,
+                            "y": ry,
+                            "w": side,
+                            "h": side,
+                            "imgW": img_w,
+                            "imgH": img_h,
+                            "detected": False,
+                        }
+                    )
+                else:
+                    bx1, by1, bx2, by2, _s = box5
+                    rx1, ry1, rx2, ry2 = expand_box(
+                        (bx1, by1, bx2, by2), max(0.0, args.padding), img_w, img_h
+                    )
+                    emit(
+                        {
+                            "type": "rect",
+                            "image": str(image_path),
+                            "x": int(rx1),
+                            "y": int(ry1),
+                            "w": int(rx2 - rx1),
+                            "h": int(ry2 - ry1),
+                            "imgW": img_w,
+                            "imgH": img_h,
+                            "detected": True,
+                        }
+                    )
+                continue
 
             if box5 is None:
                 emit({"type": "warning", "image": str(image_path), "message": f"No {args.target} detected"})

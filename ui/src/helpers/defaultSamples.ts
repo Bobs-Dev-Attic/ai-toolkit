@@ -48,6 +48,9 @@ export const defaultSampleConfig: SampleConfig = {
   sample_steps: 30,
   num_frames: 1,
   fps: 1,
+  // Log how much samples resemble the dataset (ArcFace face identity, CPU).
+  // likeness_clip left off so there is no one-time weight download.
+  likeness: true,
 }
 
 export const defaultAudioSampleConfig: SampleConfig = {
@@ -976,6 +979,7 @@ export const defaultIdeogramSamplesConfig: SampleConfig = {
   sample_steps: 30,
   num_frames: 1,
   fps: 1,
+  likeness: true,
 }
 
 // YuE2 takes its native prompt layout (style text, a [Lyrics] line, the lyrics):
@@ -992,6 +996,8 @@ export const defaultQwen25OmniSampleConfig: SampleConfig = {
   height: 512,
   guidance_scale: 1,
   sample_steps: 1,
+  // text-output model: samples are .txt, so likeness (image similarity) is N/A
+  likeness: false,
   samples: [{ prompt: 'Describe this in detail.' }, { prompt: 'Describe this in detail.' }],
 };
 

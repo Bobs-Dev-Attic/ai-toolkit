@@ -5,7 +5,7 @@ import { useEffect, useState } from 'react';
 import { apiClient } from '@/utils/api';
 import { Finding, FindingLevel } from '@/utils/preflight';
 import { RunSummary } from '@/utils/runAnalysis';
-import { LuTriangleAlert, LuCircleAlert, LuInfo, LuCircleCheck, LuLoader, LuStar, LuThumbsUp, LuThumbsDown } from 'react-icons/lu';
+import { LuTriangleAlert, LuCircleAlert, LuInfo, LuCircleCheck, LuLoader, LuStar, LuThumbsUp, LuThumbsDown, LuScanFace } from 'react-icons/lu';
 
 interface Props {
   job: Job;
@@ -143,6 +143,9 @@ export default function JobAnalysis({ job }: Props) {
         </div>
       )}
 
+      {/* Likeness vs dataset (automatic) */}
+      <LikenessPanel job={job} />
+
       {/* Rating */}
       <div className="rounded-lg border border-gray-700 bg-gray-800/40 p-4">
         <h2 className="text-gray-100 text-lg font-medium">Rate this run</h2>
@@ -213,6 +216,235 @@ function Stat({ label, value, sub }: { label: string; value: string; sub?: strin
       <div className="text-[10px] text-gray-500 uppercase tracking-wide">{label}</div>
       <div className="text-gray-100 text-lg font-medium mt-0.5">{value}</div>
       {sub && <div className="text-[11px] text-gray-500 mt-0.5">{sub}</div>}
+    </div>
+  );
+}
+
+// --------------------------------------------------------------------------- //
+// Likeness: automatic resemblance of generated samples to the training dataset.
+// A supporting signal — embedding similarity, not a verdict — that complements
+// the manual rating and shows a resemblance-over-steps trend loss cannot.
+// --------------------------------------------------------------------------- //
+interface LikenessStep {
+  step: number;
+  n_samples: number;
+  face_sim: number | null;
+  face_sim_n: number;
+  clip_sim: number | null;
+}
+interface LikenessResult {
+  device: string;
+  face_available: boolean;
+  clip_available: boolean;
+  dataset_count: number;
+  dataset_faces: number;
+  steps: LikenessStep[];
+  latest: { step: number; face_sim: number | null; clip_sim: number | null } | null;
+  generated_at?: string;
+}
+
+// Rough, clearly-labeled bands. Face (ArcFace cosine) and CLIP (ViT-B/32 cosine)
+// sit on different scales, so they get different thresholds.
+function faceBand(v: number | null): { label: string; cls: string } {
+  if (v == null) return { label: '—', cls: 'text-gray-500' };
+  if (v >= 0.5) return { label: 'strong', cls: 'text-emerald-400' };
+  if (v >= 0.35) return { label: 'moderate', cls: 'text-amber-400' };
+  return { label: 'weak', cls: 'text-rose-400' };
+}
+function clipBand(v: number | null): { label: string; cls: string } {
+  if (v == null) return { label: '—', cls: 'text-gray-500' };
+  if (v >= 0.75) return { label: 'strong', cls: 'text-emerald-400' };
+  if (v >= 0.6) return { label: 'moderate', cls: 'text-amber-400' };
+  return { label: 'weak', cls: 'text-rose-400' };
+}
+
+function LikenessPanel({ job }: { job: Job }) {
+  const [result, setResult] = useState<LikenessResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [running, setRunning] = useState(false);
+  const [progress, setProgress] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    apiClient
+      .get(`/api/jobs/${job.id}/likeness`)
+      .then(r => r.data?.result ?? null)
+      .catch(() => null)
+      .then(res => {
+        if (!cancelled) {
+          setResult(res);
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [job.id]);
+
+  const run = async () => {
+    setRunning(true);
+    setError(null);
+    setProgress('Starting…');
+    try {
+      const resp = await fetch(`/api/jobs/${job.id}/likeness`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device: 'cpu' }),
+      });
+      if (!resp.ok || !resp.body) {
+        const msg = await resp.json().catch(() => ({}));
+        throw new Error(msg?.error || `Request failed (${resp.status})`);
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buffer.indexOf('\n\n')) >= 0) {
+          const chunk = buffer.slice(0, nl).trim();
+          buffer = buffer.slice(nl + 2);
+          if (!chunk.startsWith('data:')) continue;
+          const json = chunk.slice(chunk.indexOf('data:') + 5).trim();
+          try {
+            const evt = JSON.parse(json);
+            if (evt.type === 'progress') {
+              if (evt.message) setProgress(evt.message);
+              else if (evt.phase === 'dataset' && evt.total) setProgress(`Embedding dataset ${evt.done}/${evt.total}…`);
+              else if (evt.phase === 'samples' && evt.total) setProgress(`Scoring samples ${evt.done}/${evt.total}…`);
+            } else if (evt.type === 'result') {
+              setResult(evt as LikenessResult);
+            } else if (evt.type === 'error') {
+              setError(evt.message || 'Comparison failed');
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Comparison failed');
+    } finally {
+      setRunning(false);
+      setProgress('');
+    }
+  };
+
+  const latest = result?.latest ?? null;
+  const fb = faceBand(latest?.face_sim ?? null);
+  const cb = clipBand(latest?.clip_sim ?? null);
+
+  return (
+    <div className="rounded-lg border border-gray-700 bg-gray-800/40 p-4">
+      <div className="flex items-start justify-between gap-3">
+        <div>
+          <h2 className="text-gray-100 text-lg font-medium flex items-center gap-2">
+            <LuScanFace className="text-sky-400" /> Likeness vs dataset
+          </h2>
+          <p className="text-sm text-gray-400 mt-1">
+            Compares generated samples against your dataset images by embedding similarity. Face score uses ArcFace identity (best for
+            people/characters); CLIP score is general visual match. Runs on CPU so it won&apos;t disturb a running job. A supporting signal, not a
+            verdict — final judgement is still yours below.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={run}
+          disabled={running}
+          className="shrink-0 flex items-center gap-2 px-3 py-1.5 rounded-md text-sm border border-sky-500/50 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20 disabled:opacity-50"
+        >
+          {running ? <LuLoader className="animate-spin w-4 h-4" /> : <LuScanFace className="w-4 h-4" />}
+          {running ? 'Measuring…' : result ? 'Re-measure' : 'Measure likeness'}
+        </button>
+      </div>
+
+      {running && progress && <div className="mt-3 text-xs text-gray-400">{progress}</div>}
+      {error && <div className="mt-3 text-sm text-rose-400">{error}</div>}
+
+      {loading && !result ? (
+        <div className="mt-3 text-sm text-gray-500">Checking for a previous measurement…</div>
+      ) : result ? (
+        <div className="mt-4 space-y-4">
+          {/* Latest-step headline */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
+              <div className="text-[10px] text-gray-500 uppercase tracking-wide">Face identity</div>
+              <div className={`text-lg font-medium mt-0.5 ${fb.cls}`}>
+                {latest?.face_sim != null ? latest.face_sim.toFixed(3) : '—'}
+              </div>
+              <div className="text-[11px] text-gray-500 mt-0.5">{result.face_available ? `${fb.label} · latest step` : 'no faces in dataset'}</div>
+            </div>
+            <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
+              <div className="text-[10px] text-gray-500 uppercase tracking-wide">CLIP visual</div>
+              <div className={`text-lg font-medium mt-0.5 ${cb.cls}`}>
+                {latest?.clip_sim != null ? latest.clip_sim.toFixed(3) : '—'}
+              </div>
+              <div className="text-[11px] text-gray-500 mt-0.5">{result.clip_available ? `${cb.label} · latest step` : 'CLIP unavailable'}</div>
+            </div>
+            <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
+              <div className="text-[10px] text-gray-500 uppercase tracking-wide">Compared against</div>
+              <div className="text-lg font-medium mt-0.5 text-gray-200">{result.dataset_count} imgs</div>
+              <div className="text-[11px] text-gray-500 mt-0.5">{result.dataset_faces} with a face</div>
+            </div>
+          </div>
+
+          {/* Per-step trend */}
+          {result.steps.length > 1 && (
+            <div>
+              <div className="text-xs text-gray-500 uppercase tracking-wide mb-2">Resemblance over steps</div>
+              <LikenessTrend steps={result.steps} />
+            </div>
+          )}
+
+          {result.generated_at && (
+            <div className="text-[11px] text-gray-600">Measured {new Date(result.generated_at).toLocaleString()} · device {result.device}</div>
+          )}
+        </div>
+      ) : (
+        !running && <div className="mt-3 text-sm text-gray-500">No measurement yet. Run it once samples exist for this job.</div>
+      )}
+    </div>
+  );
+}
+
+function LikenessTrend({ steps }: { steps: LikenessStep[] }) {
+  // Simple horizontal bars per step; face and CLIP on their own [0,1]-ish scale.
+  const rows = steps.map(s => ({
+    step: s.step,
+    face: s.face_sim,
+    clip: s.clip_sim,
+  }));
+  return (
+    <div className="space-y-1.5">
+      <div className="flex items-center gap-3 text-[11px] text-gray-500">
+        <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-emerald-400/70" /> face</span>
+        <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-sm bg-sky-400/70" /> clip</span>
+      </div>
+      {rows.map(r => (
+        <div key={r.step} className="flex items-center gap-2 text-xs">
+          <div className="w-16 text-right text-gray-500 font-mono">{r.step}</div>
+          <div className="flex-1 space-y-1">
+            <Bar value={r.face} color="bg-emerald-400/70" />
+            <Bar value={r.clip} color="bg-sky-400/70" />
+          </div>
+          <div className="w-28 text-right font-mono text-gray-400">
+            {r.face != null ? r.face.toFixed(2) : '—'} / {r.clip != null ? r.clip.toFixed(2) : '—'}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Bar({ value, color }: { value: number | null; color: string }) {
+  const pct = value == null ? 0 : Math.max(0, Math.min(100, value * 100));
+  return (
+    <div className="h-1.5 rounded-sm bg-gray-700/60 overflow-hidden">
+      <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />
     </div>
   );
 }
