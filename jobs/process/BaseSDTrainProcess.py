@@ -284,7 +284,7 @@ class BaseSDTrainProcess(BaseTrainProcess):
         # override in subclass
         return generate_image_config_list
 
-    def sample(self, step=None, is_first=False):
+    def sample(self, step=None, is_first=False, max_samples=None):
         if not self.accelerator.is_main_process:
             return
         flush()
@@ -302,7 +302,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
             for i in range(len(sample_config.prompts)):
                 test_image_paths.append(test_image_path_list[i % len(test_image_path_list)])
 
-        for i in range(len(sample_config.prompts)):
+        num_samples = len(sample_config.prompts)
+        if max_samples is not None:
+            num_samples = min(num_samples, max_samples)
+        for i in range(num_samples):
             if sample_config.walk_seed:
                 current_seed = start_seed + i
 
@@ -2882,6 +2885,10 @@ class BaseSDTrainProcess(BaseTrainProcess):
             self.save()
         if not self.train_config.disable_sampling:
             self.sample(self.step_num)
+            self.logger.commit(step=self.step_num)
+        elif self.train_config.final_sample_for_analysis:
+            print_acc("Generating a single final sample for analysis")
+            self.sample(self.step_num, max_samples=1)
             self.logger.commit(step=self.step_num)
         print_acc("")
         if self.accelerator.is_main_process:

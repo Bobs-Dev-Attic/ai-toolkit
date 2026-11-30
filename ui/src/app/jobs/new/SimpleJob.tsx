@@ -1792,6 +1792,22 @@ export default function SimpleJob({
                       }}
                     />
                   </div>
+                  {!isVideoModel && !isAudioModel && !isLlmModel && (
+                    <div>
+                      <Checkbox
+                        label="Final sample for analysis"
+                        className="pt-1"
+                        checked={jobConfig.config.process[0].train.final_sample_for_analysis || false}
+                        onChange={value =>
+                          setJobConfig(value, 'config.process[0].train.final_sample_for_analysis')
+                        }
+                      />
+                      <div className="pl-6 text-[11px] text-gray-500 -mt-0.5">
+                        Generates one sample image when the run finishes — even if sampling is disabled — so the analysis has
+                        something to compare against your dataset.
+                      </div>
+                    </div>
+                  )}
                   <div>
                     <Checkbox
                       label="Measure Likeness vs Dataset"

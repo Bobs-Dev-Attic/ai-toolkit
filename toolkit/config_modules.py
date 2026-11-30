@@ -424,6 +424,10 @@ class TrainConfig:
         self.noise_offset = kwargs.get('noise_offset', 0.0)
         self.skip_first_sample = kwargs.get('skip_first_sample', False)
         self.force_first_sample = kwargs.get('force_first_sample', False)
+        # Generate a single sample image at the very end of the run, even when
+        # sampling is otherwise disabled, so post-run analysis (likeness vs
+        # dataset) has something to compare against. Image models only.
+        self.final_sample_for_analysis = kwargs.get('final_sample_for_analysis', False)
         self.gradient_checkpointing = kwargs.get('gradient_checkpointing', True)
         self.weight_jitter = kwargs.get('weight_jitter', 0.0)
         self.merge_network_on_save = kwargs.get('merge_network_on_save', False)
