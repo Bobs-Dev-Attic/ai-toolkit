@@ -314,6 +314,9 @@ export const CONFIG_PRESETS: Record<string, ConfigPreset[]> = {
       },
     },
   ],
+  // Ref2V (image-reference) and FastH3 8-step share the H3 DiT + Qwen3-VL TE +
+  // VAEs, so their VRAM envelope (and thus the memory levers) is the same.
+  // Referenced by string key below once CONFIG_PRESETS exists; see alias block.
 
   // ───────────────────────────────────────────────────────────────────
   // SDXL (lightweight compared to FLUX/Qwen; can fit much more comfortably)
@@ -746,6 +749,10 @@ CONFIG_PRESETS['qwen_image:2512'] = CONFIG_PRESETS.qwen_image;
 CONFIG_PRESETS['qwen_image_edit'] = CONFIG_PRESETS.qwen_image;
 CONFIG_PRESETS['qwen_image_edit_plus'] = CONFIG_PRESETS.qwen_image;
 CONFIG_PRESETS['qwen_image_edit_plus:2511'] = CONFIG_PRESETS.qwen_image;
+// MiniMax-H3 Ref2V (image-reference) and FastH3 8-Step V2 share the H3 DiT +
+// Qwen3-VL-32B TE + video/audio VAEs, so they share the H3 VRAM envelope.
+CONFIG_PRESETS['minimax_h3_ref2va'] = CONFIG_PRESETS.minimax_h3;
+CONFIG_PRESETS['minimax_h3_vsa'] = CONFIG_PRESETS.minimax_h3;
 // HiDream variants share the hidream envelope.
 CONFIG_PRESETS['hidream_e1'] = CONFIG_PRESETS.hidream;
 CONFIG_PRESETS['hidream_o1'] = CONFIG_PRESETS.hidream;
