@@ -100,7 +100,7 @@ export default function SimpleJob({
         options: group.options.filter((o: any) => allow.has(o.value) || o.value === currentArch),
       }))
       .filter(group => group.options.length > 0);
-  }, [appSettings.ENABLED_MODEL_ARCHS, jobConfig.config.process[0].model.arch]);
+  }, [groupedModelOptions, appSettings.ENABLED_MODEL_ARCHS, jobConfig.config.process[0].model.arch]);
 
   const modelArch = useMemo(() => {
     return modelArchs.find(a => a.name === jobConfig.config.process[0].model.arch) as ModelArch;
