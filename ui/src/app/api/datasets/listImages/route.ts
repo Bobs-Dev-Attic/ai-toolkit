@@ -26,7 +26,7 @@ export async function POST(request: Request) {
     }
 
     // Find all images recursively
-    const imageFiles = findImagesRecursively(datasetFolder);
+    const imageFiles = await findImagesRecursively(datasetFolder);
 
     // Sort server-side so the client doesn't have to sort large lists.
     imageFiles.sort((a, b) => a.localeCompare(b));
@@ -68,27 +68,49 @@ export async function POST(request: Request) {
  * @param dir Directory to search
  * @returns Array of absolute paths to image files
  */
-function findImagesRecursively(dir: string): string[] {
+async function findImagesRecursively(dir: string, visited: Set<string> = new Set()): Promise<string[]> {
+  // realpath guard so symlink cycles can't recurse forever
+  const real = await fs.promises.realpath(dir).catch(() => dir);
+  if (visited.has(real)) return [];
+  visited.add(real);
+
   const imageExtensions = ['.png', '.jpg', '.jpeg', '.webp', '.mp4', '.avi', '.mov', '.mkv', '.wmv', '.m4v', '.flv', '.mp3', '.wav', '.flac', '.ogg'];
   let results: string[] = [];
 
-  // withFileTypes avoids a separate statSync per entry — a big win on large datasets
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  // withFileTypes avoids a separate stat per entry — a big win on large datasets.
+  // Async readdir yields between directories so other requests aren't blocked.
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true });
 
+  const subdirs: string[] = [];
   for (const entry of entries) {
     const name = entry.name;
     if (name.startsWith('.')) continue;
     const itemPath = path.join(dir, name);
 
-    if (entry.isDirectory()) {
+    let isDir = entry.isDirectory();
+    let isFile = entry.isFile();
+    if (entry.isSymbolicLink()) {
+      // follow symlinks; broken links are skipped
+      const stat = await fs.promises.stat(itemPath).catch(() => null);
+      isDir = !!stat?.isDirectory();
+      isFile = !!stat?.isFile();
+    }
+
+    if (isDir) {
       if (name === '_controls') continue;
-      results = results.concat(findImagesRecursively(itemPath));
-    } else if (entry.isFile()) {
+      subdirs.push(itemPath);
+    } else if (isFile) {
       const ext = path.extname(name).toLowerCase();
       if (imageExtensions.includes(ext)) {
         results.push(itemPath);
       }
     }
+  }
+
+  // Recurse into subdirectories concurrently.
+  const nested = await Promise.all(subdirs.map(subdir => findImagesRecursively(subdir, visited)));
+  for (const list of nested) {
+    results = results.concat(list);
   }
 
   return results;

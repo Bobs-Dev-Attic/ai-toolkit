@@ -6,6 +6,7 @@ import { apiClient } from '@/utils/api';
 import AudioPlayer from './AudioPlayer';
 import { isVideo, isAudio } from '@/utils/basic';
 import ImageLightbox from './ImageLightbox';
+import { withReadKey } from '@/utils/readKey';
 
 interface DatasetImageCardProps {
   imageUrl: string;
@@ -159,7 +160,7 @@ const DatasetImageCard: React.FC<DatasetImageCardProps> = ({
   // Cache-buster: re-fetch when the file size changes (file was rewritten by an
   // op) or when the parent bumps reloadSignal (manual Refresh).
   const cacheKey = `${size ?? 0}-${reloadSignal}`;
-  const mediaSrc = `/api/img/${encodeURIComponent(imageUrl)}?v=${cacheKey}`;
+  const mediaSrc = withReadKey(`/api/img/${encodeURIComponent(imageUrl)}?v=${cacheKey}`);
 
   return (
     <div
