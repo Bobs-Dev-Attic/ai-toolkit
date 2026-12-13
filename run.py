@@ -16,6 +16,17 @@ if "SEED" in os.environ:
 
 sys.path.insert(0, os.getcwd())
 
+# Verify TLS against the OS trust store instead of certifi only, so HTTPS
+# scanners that re-sign traffic with a locally trusted root (e.g. Avast) don't
+# break Hugging Face downloads with CERTIFICATE_VERIFY_FAILED (which
+# huggingface_hub then surfaces as "client has been closed" on retry).
+# Must run before anything creates an SSL context.
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
+
 # The UI launches jobs with no console; keep anything we shell out to (torch
 # compiles, HF git downloads) from flashing a console window. Must come before
 # any import that might spawn a subprocess.
